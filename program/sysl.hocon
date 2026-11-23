@@ -13,13 +13,10 @@ package {
 // **Three coordinates, and each is imported from directly.** Skitter brings SDL3 and the phone's
 // bridge, discovery included; syslUI's SDL driver brings the toolkit; llhttp reads the responses,
 // chunked or not, which is the part of HTTP worth not writing by hand. The sockets, the JSON and the
-// threads are the standard library's.
-//
-// **Skitter is pinned to a commit until discovery is released**: `discover` is on its
-// `marshal-remote` branch, not yet in a tag.
+// threads are the standard library's. Discovery arrived in skitter 0.4.0.
 dependencies {
-  skitter    { git = "github.com/sysl-lang/skitter",    rev = "ea6a4db" }
-  syslui-sdl { git = "github.com/sysl-lang/syslui-sdl", version = "0.2.33" }
+  skitter    { git = "github.com/sysl-lang/skitter",    version = "0.4.0" }
+  syslui-sdl { git = "github.com/sysl-lang/syslui-sdl", version = "0.2.34" }
   llhttp     { git = "github.com/sysl-lang/llhttp",     version = "0.2.5" }
 }
 

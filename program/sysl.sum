@@ -10,8 +10,11 @@ github.com/sysl-lang/sdl3 v0.3.27 sha256:009968ed7e555e168342590c9e34e1254f9338f
 github.com/sysl-lang/skitter v0.3.6 sha256:8432ab7c061648ad3f98448ca57ce7c6d7fc592c1ed45c85a392c0089db75afd
 github.com/sysl-lang/skitter v0.3.7 sha256:83749ba0ecb490497779fb6a4b9988bf8d11ab6e0940be00c357687a1e598abc
 github.com/sysl-lang/skitter v0.3.8 sha256:f0f6c5dcfdf985d6f71f723545182e4484b8ea8f556e261e47d9361c24592142
+github.com/sysl-lang/skitter v0.4.0 sha256:b5198a8ac037967ab03b200f29eb6779b85e1976cb6076cfcb18cc45868f01a2
 github.com/sysl-lang/skitter ea6a4dbe085e335e11d335542913317158480a15 sha256:b4a30fadbbadad0a1972adda36c927150241ccdfccaf040bb6e8517cf0ca8056
 github.com/sysl-lang/syslui v0.2.6 sha256:2e585e0bdf7228080bccdc3fdfe30a7375323611ff5149ac9a596d0e3eb5827c
+github.com/sysl-lang/syslui v0.2.7 sha256:02f7fe8e65787c3545ae319a366c6017305901b3c694385829fce0cc8be5a48b
 github.com/sysl-lang/syslui-sdl v0.2.33 sha256:8163a2a99be0036c921e1e7b288c38c29911ea7ff74a08ea869a67b6ff487bc0
+github.com/sysl-lang/syslui-sdl v0.2.34 sha256:089f0b4400d89cdb85b408c1a68f560e6e82ce3c9ed68069fa542c12e484ca23
 github.com/sysl-lang/toml v0.1.5 sha256:5d618ec1c07ca104a8e5b4b7f90b25a1c413c3be836767c46a3065ebc9f527c1
 github.com/sysl-lang/toml v0.1.6 sha256:595e3811bb96904c8f3496a14c4afc175cea6e28810dfb983bb6df6f49ba0728
