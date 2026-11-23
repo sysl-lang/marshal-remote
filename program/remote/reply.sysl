@@ -1,0 +1,37 @@
+// What an exchange with marshal came to, sorted into what the app does about each.
+//
+// **A 401 is its own case because it is the one answer that changes what the app asks next**: the
+// token is forgotten and the person asked for it again. A 404 is its own because a job that was
+// open can age out of marshal's list. Everything else that is not a 200 is a failure to show.
+
+module remote
+
+import sysl.buf.Buf
+
+/** Where the three paths of v1 are. */
+const STATUS_PATH: string = "/v1/status"
+const JOBS_PATH: string = "/v1/jobs"
+
+job_path(id: long) -> string = s"/v1/jobs/${id}"
+
+enum Reply
+    /** A 200, and its body. */
+    Body(bytes: Buf[u8])
+
+    /** A 401: the token is missing, wrong, or rotated. */
+    Unauthorized
+
+    /** A 404, and marshal's reason. */
+    NotFound(why: string)
+
+    /** Anything else: no answer, or one the app has nothing to do with but show. */
+    Failed(why: string)
+
+/** Sorts a response, or the failure to get one. */
+reply_of(r: Result[Response, string]) -> Reply = r match
+    Err(why) -> Failed(why)
+    Ok(resp) -> resp.status match
+        200 -> Body(resp.body)
+        401 -> Unauthorized
+        404 -> NotFound(decode_error(resp.body.view(), 404))
+        _ -> Failed(decode_error(resp.body.view(), resp.status))

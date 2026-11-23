@@ -1,0 +1,68 @@
+// Following a job's log by polling `/v1/jobs/{id}/log?from=<next>`.
+//
+// **The offsets are marshal's, in bytes of the raw log, and are never computed here.** The text that
+// comes back has had invalid UTF-8 replaced, so its length need not match the span it covers; the
+// next request starts at the answer's `next`, never at `from` plus what arrived. An answer whose
+// `from` is not the offset asked for is not ours to splice in — a reply to an earlier request that
+// arrived late — and is refused rather than glued on twice.
+//
+// **How soon to ask again follows from the answer.** A full page means more is waiting, so at once;
+// a short one means the job is writing, so soon; nothing new means it is quiet, so later; `done`
+// means never.
+
+module remote
+
+import sysl.text.is_char_boundary
+
+/** The most a single request asks for. marshal's own default, said out loud. */
+const LOG_PAGE: long = 65536
+
+/** How much of a log is kept on screen. Older text is dropped from the front, at a character. */
+const KEEP_BYTES: usize = 262144
+
+/** The wait after a short answer, and after an empty one, in milliseconds. */
+const WRITING_MS: int = 1000
+const QUIET_MS: int = 2500
+
+/** A log being followed: the job, the offset to ask from next, what is shown, and whether the end
+ * has been reached. */
+struct Tail derives Eq
+    job: long
+    next: long
+    done: bool
+    text: string
+    dropped: usize
+
+/** The start of a job's log. */
+tail_of(job: long) -> Tail = Tail(job, 0, false, "", 0)
+
+/** The request that continues a tail, asking for at most `max` bytes. */
+log_path(t: Tail, max: long = LOG_PAGE) -> string = s"/v1/jobs/${t.job}/log?from=${t.next}&max=${max}"
+
+/** A tail with one more piece on its end, or why the piece does not belong there. */
+extend(t: Tail, c: LogChunk) -> Result[Tail, string]
+    if c.from != t.next then return Err(s"a piece of log from ${c.from}, asked for ${t.next}")
+
+    val (text, dropped) = kept(t.text + c.text)
+
+    Ok(Tail(t.job, c.next, c.done, text, t.dropped + dropped))
+
+/** The last `KEEP_BYTES` of `s` or a little less, starting at a character, and how much went. */
+kept(s: string) -> (string, usize)
+    if s.len <= KEEP_BYTES then return (s, 0)
+
+    var at = s.len - KEEP_BYTES
+
+    while at < s.len && !is_char_boundary(s.bytes[at])
+        at += 1
+
+    (s[at..<s.len], at)
+
+/** Milliseconds until the next request after `c`, which asked for `max` bytes, or `None` when there
+ * is nothing more to ask. */
+wait_after(c: LogChunk, max: long = LOG_PAGE) -> Option[int]
+    if c.done then return None
+    if c.next - c.from >= max then return Some(0)
+    if c.next > c.from then return Some(WRITING_MS)
+
+    Some(QUIET_MS)

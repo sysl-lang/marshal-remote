@@ -1,0 +1,61 @@
+// marshal's token: taken once, kept, sent on every request, and forgotten when marshal refuses it.
+//
+// **The token is 128 random bits written as 26 lowercase base32 characters** (`marshal remote
+// token` prints it). A person types or pastes it once, so the reading forgives what a paste brings
+// along — spaces around it and inside it, capitals from a base32 tool that writes them — and refuses
+// everything else at once, rather than letting a mistyped token reach marshal and come back as a 401
+// that says less about what was wrong.
+
+module remote
+
+import sh.sysl.skitter.Prefs
+import sysl.text.Search
+
+/** How many characters a token has. */
+const TOKEN_LEN: int = 26
+
+/** The key the token is kept under in the app's settings, and the key the address is kept under. */
+const TOKEN_KEY: string = "token"
+const ADDRESS_KEY: string = "address"
+
+/** A token as typed — spaces dropped, capitals lowered — or what is wrong with it. */
+parse_token(typed: string) -> Result[string, string]
+    var out = ""
+
+    for b in typed.bytes
+        if b == u8(' ') || b == u8('\t') || b == u8('\n') || b == u8('\r') then continue
+
+        val c = if b >= u8('A') && b <= u8('Z') then b + 32 else b
+
+        if !((c >= u8('a') && c <= u8('z')) || (c >= u8('2') && c <= u8('7')))
+            return Err("a token holds only the letters a to z and the digits 2 to 7")
+
+        out = out + str_of_byte(c)
+
+    if out.len != TOKEN_LEN then return Err(s"a token is ${TOKEN_LEN} characters; that was ${out.len}")
+
+    Ok(out)
+end parse_token
+
+private str_of_byte(b: u8) -> string = s"${char(u32(b))}"
+
+/** The header every request carries. */
+authorization(token: string) -> string = s"Authorization: Bearer ${token}"
+
+/** The token kept from last time, if there is one. */
+saved_token(p: &Prefs) -> Option[string]
+    val t = p.string(TOKEN_KEY, "")
+
+    if t.len == 0 then None else Some(t)
+
+/** Keeps a token for next time. */
+save_token(p: &Prefs, token: string) = p.set_string(TOKEN_KEY, token)
+
+/** Forgets the token: marshal refused it, so it was rotated or mistyped, and asking again is the
+ * only thing that helps. */
+forget_token(p: &Prefs) = p.set_string(TOKEN_KEY, "")
+
+/** The typed address kept from last time, or the empty string. */
+saved_address(p: &Prefs) -> string = p.string(ADDRESS_KEY, "")
+
+save_address(p: &Prefs, address: string) = p.set_string(ADDRESS_KEY, address)

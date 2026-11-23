@@ -1,0 +1,68 @@
+// Where marshal listens: a host and a port, from discovery or typed by hand.
+//
+// **The typed form is the fallback for a network that blocks multicast**, so it is read leniently
+// where a person is likely to paste something longer than asked for — a scheme in front, a slash
+// behind — and strictly where a mistake would only fail later and less clearly: a port that is not a
+// number, a second colon, a space in the host.
+
+module remote
+
+import sysl.text.{parse_int, Search}
+
+/** The port marshal's listener takes when its config names none. */
+const DEFAULT_PORT: int = 7177
+
+/** A host — a name or a dotted address — and the port marshal answers on. */
+struct Endpoint derives Eq
+    host: string
+    port: int
+
+    /** `host:port`, as typed and as shown. */
+    text(self) -> string = s"${self.host}:${self.port}"
+
+/** A typed `host:port`, or `host` alone for the default port; or what is wrong with it, said so a
+ * person can fix it.
+ *
+ * `http://` in front and a `/` behind are dropped, since an address copied from a browser carries
+ * both. The listener is IPv4 only, so a host is a name or a dotted address and never holds a colon.
+ */
+parse_endpoint(typed: string) -> Result[Endpoint, string]
+    var s = typed.trim()
+
+    if s.starts_with("http://") then s = s[7..<s.len]
+    if s.ends_with("/") then s = s[0..<s.len - 1]
+    if s.len == 0 then return Err("type the Mac's address, such as 192.168.1.20:7177")
+
+    val colon = s.index_of(":")
+
+    val host = colon match
+        Some(i) -> s[0..<i]
+        None -> s
+
+    if host.len == 0 then return Err("no host before the ':'")
+
+    for b in host.bytes
+        if !host_byte(b) then return Err(s"'${host}' is not a host name or an IPv4 address")
+
+    val port = colon match
+        None -> DEFAULT_PORT
+        Some(i) ->
+            val digits = s[i + 1..<s.len]
+
+            if digits.len == 0 then return Err("no port after the ':'")
+
+            for b in digits.bytes
+                if b < u8('0') || b > u8('9') then return Err(s"'${digits}' is not a port number")
+
+            parse_int(digits) match
+                Ok(n) -> n
+                Err(_) -> return Err(s"'${digits}' is not a port number")
+
+    if port < 1 || port > 65535 then return Err(s"port ${port} is outside 1 to 65535")
+
+    Ok(Endpoint(host, port))
+end parse_endpoint
+
+private host_byte(b: u8) -> bool =
+    (b >= u8('a') && b <= u8('z')) || (b >= u8('A') && b <= u8('Z')) || (b >= u8('0') && b <= u8('9')) ||
+        b == u8('.') || b == u8('-')

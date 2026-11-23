@@ -1,0 +1,426 @@
+// A fixture marshal: a server on loopback that speaks the v1 contract, and the HTTP client's tests
+// against it.
+//
+// **It is the contract's shapes and nothing else** — fixed jobs, a fixed status, and a log with an
+// invalid byte in it — answered over a real socket, so these tests cross everything the phone does
+// short of the radio: the request line, the token, llhttp's reading of the answer, the JSON, and
+// the offsets of a tail followed to its end. The log answers are sent chunked and everything else
+// with a `Content-Length`, so both framings are read.
+//
+// **One server per test, on a port the system picks**, so tests running in parallel never meet. It
+// runs on a thread of its own and stops when it is asked for `/quit`.
+
+module remote
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.net.{ipv4, socket, Socket}
+import sysl.sync.Atomic
+import sysl.text.{parse_long, Search}
+import sysl.threads.spawn
+
+private const TOKEN: string = "abcdefghijklmnopqrstuvwx27"
+
+private const STATUS: string = "{\"version\":\"0.9.0\",\"host\":\"fixture-mac\",\"units\":{\"used\":5.25,\"total\":12},\"mem\":{\"used_bytes\":1073741824,\"total_bytes\":34359738368},\"jobs\":{\"running\":2,\"queued\":2}}"
+
+private const JOB_9150: string = "{\"id\":9150,\"label\":\"train-0133b\",\"kind\":\"test\",\"dir\":\"/Users/ed/dev\",\"state\":\"running\",\"detail\":null,\"landing\":false,\"units\":4,\"mem_bytes\":0,\"submitted\":\"2026-11-23T10:00:00Z\",\"started\":\"2026-11-23T10:00:05Z\",\"ended\":null,\"elapsed_s\":1421,\"deadline_s\":7200,\"exit\":null}"
+
+// Running and queued first, then finished newest first — and one of each thing the reader has to
+// survive: a fractional unit count, a `detail`, a state v1 does not name, nulls everywhere.
+private const JOBS: string = "{\"jobs\":[" + JOB_9150 +
+    ",{\"id\":9152,\"label\":\"sweep\",\"kind\":\"build\",\"dir\":null,\"state\":\"paused\",\"detail\":\"by user\",\"landing\":null,\"units\":1.25,\"mem_bytes\":null,\"submitted\":\"2026-11-23T10:01:00Z\",\"started\":\"2026-11-23T10:01:01Z\",\"ended\":null,\"elapsed_s\":60,\"deadline_s\":null,\"exit\":null}" +
+    ",{\"id\":9153,\"label\":null,\"kind\":null,\"dir\":null,\"state\":\"queued\",\"detail\":\"held\",\"landing\":false,\"units\":2,\"mem_bytes\":null,\"submitted\":\"2026-11-23T10:02:00Z\",\"started\":null,\"ended\":null,\"elapsed_s\":null,\"deadline_s\":3600,\"exit\":null}" +
+    ",{\"id\":9149,\"label\":\"docs\",\"kind\":\"test\",\"dir\":\"/x\",\"state\":\"killed\",\"detail\":\"lost\",\"landing\":false,\"units\":1,\"mem_bytes\":0,\"submitted\":\"2026-11-23T09:00:00Z\",\"started\":\"2026-11-23T09:00:01Z\",\"ended\":\"2026-11-23T09:30:00Z\",\"elapsed_s\":1799,\"deadline_s\":7200,\"exit\":null}" +
+    ",{\"id\":9148,\"label\":\"unit\",\"kind\":\"test\",\"dir\":\"/x\",\"state\":\"exited\",\"detail\":null,\"landing\":true,\"units\":1,\"mem_bytes\":0,\"submitted\":\"2026-11-23T08:00:00Z\",\"started\":\"2026-11-23T08:00:01Z\",\"ended\":\"2026-11-23T08:01:00Z\",\"elapsed_s\":59,\"deadline_s\":600,\"exit\":0}" +
+    "]}"
+
+// The raw log of job 9150: two lines, one byte between them that is not UTF-8.
+private raw_log() -> Buf[u8]
+    var b: Buf[u8] = buf()
+
+    b.extend("line one\n".bytes)
+    b.push(0xFF)
+    b.extend("line two\n".bytes)
+    b
+
+// ## The server
+
+private struct Fixture
+    port: Atomic[int]
+
+// What a request asked for: its path and query, and the token it carried, if any.
+private struct Asked
+    target: string
+    token: string
+
+private serve(f: *Fixture)
+    val at = ipv4(127, 0, 0, 1, 0)
+    val l = socket(at).unwrap()
+
+    l.reuse_address().unwrap()
+    l.bind(at).unwrap()
+    l.listen().unwrap()
+    f.port.store(l.local().unwrap().port())
+
+    loop
+        val (c, _) = l.accept().unwrap()
+        val asked = read_head(c)
+
+        if asked.target == "/quit"
+            reply(c, 200, "{}", false)
+            c.close().unwrap_or(())
+            break
+
+        answer(c, asked)
+        c.close().unwrap_or(())
+
+    l.close().unwrap_or(())
+end serve
+
+// Reads a request's head, up to the blank line, and picks out what the fixture answers on.
+private read_head(c: Socket) -> Asked
+    var got: Buf[u8] = buf()
+    var chunk = [u8(0); 1024]
+
+    loop
+        val n = c.recv(chunk).unwrap()
+
+        if n == 0 then break
+
+        got.extend(chunk[0..<n])
+
+        if str_of(got).contains("\r\n\r\n") then break
+
+    val head = str_of(got)
+    val lines = head.split("\r\n")
+    val first = lines[0].split(" ")
+    var token = ""
+
+    for line in lines
+        if line.starts_with("Authorization: Bearer ") then token = line[22..<line.len]
+
+    Asked(if first.len > 1 then first[1] else "", token)
+end read_head
+
+private str_of(b: Buf[u8]) -> string = sysl.text.from_utf8_lossy(b.view())
+
+private answer(c: Socket, asked: Asked)
+    if asked.token != TOKEN then return reply(c, 401, "{\"error\":\"unauthorized\"}", false)
+
+    val t = asked.target
+
+    if t == STATUS_PATH then return reply(c, 200, STATUS, false)
+    if t == JOBS_PATH then return reply(c, 200, JOBS, false)
+    if t == "/v1/jobs/9150" then return reply(c, 200, JOB_9150, false)
+    if t.starts_with("/v1/jobs/9150/log?") then return reply(c, 200, log_answer(t), true)
+    if t == "/v1/broken" then return c.send_all("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"jobs\"".bytes).unwrap()
+    if t == "/v1/garbage" then return c.send_all("SSH-2.0-OpenSSH\r\n\r\n".bytes).unwrap()
+
+    reply(c, 404, "{\"error\":\"no such job\"}", false)
+end answer
+
+// `from` and `max` out of a query; a missing one is 0 and 65536, as marshal's defaults are.
+private query_long(target: string, name: string, fallback: long) -> long
+    val q = target.index_of("?").unwrap_or(target.len)
+
+    for pair in target[q + 1..<target.len].split("&")
+        if pair.starts_with(name + "=")
+            return parse_long(pair[name.len + 1..<pair.len]).unwrap_or(fallback)
+
+    fallback
+
+// A piece of the log as marshal answers one: raw offsets, text with the bad byte replaced, and
+// `done` once the job — over, here — has been read to its end.
+private log_answer(target: string) -> string
+    val log = raw_log()
+    val size = long(log.len())
+    val from = query_long(target, "from", 0)
+    val max = query_long(target, "max", 65536)
+    val start = if from > size then size else from
+    val end_at = if start + max > size then size else start + max
+    val text = json_text(log.view()[usize(start)..<usize(end_at)])
+
+    s"{\"from\":${start},\"next\":${end_at},\"done\":${end_at == size},\"text\":\"${text}\"}"
+
+// The bytes as a JSON string's contents: a newline escaped, and the byte that is not UTF-8 as the
+// replacement character's escape — which is what marshal sends for it.
+private json_text(b: []const u8) -> string
+    var out = ""
+
+    for x in b
+        if x == 0xFF
+            out = out + "\\ufffd"
+        elif x == u8('\n')
+            out = out + "\\n"
+        elif x == u8('"')
+            out = out + "\\\""
+        else
+            out = out + s"${char(u32(x))}"
+
+    out
+
+private reason(status: int) -> string = status match
+    200 -> "OK"
+    401 -> "Unauthorized"
+    _ -> "Not Found"
+
+private hex(n: usize) -> string
+    val digits = "0123456789abcdef"
+
+    if n < 16 then return digits[n..<n + 1]
+
+    hex(n / 16) + digits[n % 16..<n % 16 + 1]
+
+// An answer with a `Content-Length`, or chunked in pieces of seven bytes so that a piece boundary
+// lands inside the JSON, inside a string and inside an escape.
+private reply(c: Socket, status: int, body: string, chunked: bool)
+    val head = s"HTTP/1.1 ${status} ${reason(status)}\r\nContent-Type: application/json\r\nConnection: close\r\n"
+
+    if !chunked
+        c.send_all(s"${head}Content-Length: ${body.len}\r\n\r\n${body}".bytes).unwrap()
+        return
+
+    c.send_all(s"${head}Transfer-Encoding: chunked\r\n\r\n".bytes).unwrap()
+
+    var at = 0
+
+    while at < body.len
+        val n = if body.len - at < 7 then body.len - at else 7
+
+        c.send_all(s"${hex(n)}\r\n${body[at..<at + n]}\r\n".bytes).unwrap()
+        at += n
+
+    c.send_all("0\r\n\r\n".bytes).unwrap()
+end reply
+
+// ## Running one
+
+// Starts a fixture, runs `body` against its address, then stops it and waits for it.
+private with_fixture(body: &Fn(Endpoint) -> unit)
+    val f: &Fixture = Fixture(Atomic(0))
+    val t = spawn(&serve, &*f).unwrap()
+
+    while f.port.load() == 0
+        sysl.threads.yield_now()
+
+    val at = Endpoint("127.0.0.1", f.port.load())
+
+    body(at)
+    get(at, "/quit", TOKEN).unwrap()
+    assert(t.join())
+
+// ## The client against it
+
+@test
+private the_status_comes_back_whole()
+    with_fixture(at ->
+        reply_of(get(at, STATUS_PATH, TOKEN)) match
+            Body(b) ->
+                val s = decode_status(b.view()).unwrap()
+
+                assert_eq(s.host, Some("fixture-mac"))
+                assert_eq(s.units_used, Some(5.25))
+                assert_eq(s.mem_total, Some(34359738368))
+            _ -> assert(false, "no status"))
+
+@test
+private the_job_list_comes_back_in_marshals_order()
+    with_fixture(at ->
+        reply_of(get(at, JOBS_PATH, TOKEN)) match
+            Body(b) ->
+                val jobs = decode_jobs(b.view()).unwrap()
+
+                assert_eq(jobs.len(), 5)
+                assert_eq(jobs[0].id, 9150)
+                assert_eq(jobs[1].state, Other("paused"))
+                assert_eq(jobs[1].units, Some(1.25))
+                assert_eq(state_text(jobs[2]), "queued (held)")
+                assert_eq(state_text(jobs[3]), "killed (lost)")
+                assert_eq(jobs[4].exit, Some(0))
+            _ -> assert(false, "no list"))
+
+@test
+private one_job_comes_back_by_its_number()
+    with_fixture(at ->
+        reply_of(get(at, job_path(9150), TOKEN)) match
+            Body(b) -> assert_eq(decode_job(b.view()).unwrap().label, Some("train-0133b"))
+            _ -> assert(false, "no job"))
+
+@test
+private a_job_marshal_does_not_have_is_a_404_with_its_reason()
+    with_fixture(at ->
+        reply_of(get(at, job_path(1), TOKEN)) match
+            NotFound(why) -> assert_eq(why, "no such job")
+            _ -> assert(false, "not a 404"))
+
+// A wrong token, an empty one, and one that is right but for its case: each is a 401, never an
+// answer — and the app is told so as `Unauthorized`, which is what makes it ask again.
+@test
+private a_wrong_or_missing_token_is_unauthorized()
+    with_fixture(at ->
+        for token in ["abcdefghijklmnopqrstuvwx22", "", "ABCDEFGHIJKLMNOPQRSTUVWX27"]
+            val r = get(at, JOBS_PATH, token).unwrap()
+
+            assert_eq(r.status, 401)
+            assert_eq(decode_error(r.body.view(), 401), "unauthorized")
+
+            reply_of(Ok(r)) match
+                Unauthorized -> ()
+                _ -> assert(false, "not unauthorized"))
+
+// The token the person typed, read through `parse_token`, is the one marshal accepts.
+@test
+private a_pasted_token_is_accepted_once_read()
+    with_fixture(at ->
+        val typed = parse_token("ABCDEFGH IJKLMNOP QRSTUVWX 27").unwrap()
+
+        assert_eq(get(at, STATUS_PATH, typed).unwrap().status, 200))
+
+// The log answers are chunked in sevens, so a chunk boundary falls inside the JSON and inside the
+// escape; the text still arrives whole, with the bad byte replaced and the offsets raw.
+@test
+private a_chunked_log_answer_reads_whole()
+    with_fixture(at ->
+        reply_of(get(at, log_path(tail_of(9150)), TOKEN)) match
+            Body(b) ->
+                val c = decode_log(b.view()).unwrap()
+
+                assert_eq(c, LogChunk(0, 19, true, "line one\n\u{FFFD}line two\n"))
+            _ -> assert(false, "no log"))
+
+// Followed five bytes at a time, as `wait_after` says, the tail reaches the end in four requests,
+// asks no fifth, and holds exactly what one big request would have.
+@test
+private a_tail_followed_in_small_pages_reaches_the_end()
+    with_fixture(at ->
+        var t = tail_of(9150)
+        var asked = 0
+
+        loop
+            val c = reply_of(get(at, log_path(t, 5), TOKEN)) match
+                Body(b) -> decode_log(b.view()).unwrap()
+                _ -> return assert(false, "no log")
+
+            asked += 1
+            t = extend(t, c).unwrap()
+
+            wait_after(c, 5) match
+                None -> break
+                Some(ms) -> assert_eq(ms, if c.next - c.from == 5 then 0 else WRITING_MS)
+
+        assert_eq(asked, 4)
+        assert_eq(t.next, 19)
+        assert(t.done)
+        assert_eq(t.text, "line one\n\u{FFFD}line two\n"))
+
+// Asked from the end, a finished log answers nothing more and `done`.
+@test
+private a_tail_asked_from_the_end_is_done()
+    with_fixture(at ->
+        reply_of(get(at, "/v1/jobs/9150/log?from=19", TOKEN)) match
+            Body(b) -> assert_eq(decode_log(b.view()).unwrap(), LogChunk(19, 19, true, ""))
+            _ -> assert(false, "no log"))
+
+@test
+private an_answer_cut_short_is_an_error()
+    with_fixture(at ->
+        val r = get(at, "/v1/broken", TOKEN)
+
+        assert(r.is_err())
+        reply_of(r) match
+            Failed(_) -> ()
+            _ -> assert(false, "not a failure"))
+
+@test
+private an_answer_that_is_not_http_is_an_error()
+    with_fixture(at ->
+        val r = get(at, "/v1/garbage", TOKEN)
+
+        assert(r.is_err())
+        assert(r.unwrap_err().starts_with("the answer is not HTTP")))
+
+// A port nothing listens on: the system picks one, and it is closed before it is dialled.
+@test
+private nothing_listening_is_an_error_naming_the_address()
+    val at = ipv4(127, 0, 0, 1, 0)
+    val s = socket(at).unwrap()
+
+    s.bind(at).unwrap()
+
+    val port = s.local().unwrap().port()
+
+    s.close().unwrap()
+
+    val r = get(Endpoint("127.0.0.1", port), STATUS_PATH, TOKEN, 2000)
+
+    assert(r.is_err())
+    assert(r.unwrap_err().starts_with(s"cannot reach 127.0.0.1:${port}"))
+
+// ## An exchange: the same requests, on a thread, polled the way a frame loop polls
+
+private settle(x: Exchange) -> Reply
+    loop
+        x.poll() match
+            Some(r) -> return r
+            None -> sysl.threads.yield_now()
+
+@test
+private an_exchange_brings_the_list_back_from_its_thread()
+    with_fixture(at ->
+        val x = start(at, JOBS_PATH, TOKEN).unwrap()
+
+        assert_eq(x.path, JOBS_PATH)
+
+        settle(x) match
+            Body(b) -> assert_eq(decode_jobs(b.view()).unwrap().len(), 5)
+            _ -> assert(false, "no list"))
+
+@test
+private an_exchange_carries_a_401_back()
+    with_fixture(at ->
+        settle(start(at, JOBS_PATH, "abcdefghijklmnopqrstuvwx22").unwrap()) match
+            Unauthorized -> ()
+            _ -> assert(false, "not unauthorized"))
+
+// Several at once, as a list refresh and a log poll overlap: each answer is its own request's.
+@test
+private exchanges_in_flight_together_keep_their_own_answers()
+    with_fixture(at ->
+        val a = start(at, STATUS_PATH, TOKEN).unwrap()
+        val b = start(at, job_path(1), TOKEN).unwrap()
+        val c = start(at, log_path(tail_of(9150)), TOKEN).unwrap()
+
+        settle(c) match
+            Body(x) -> assert_eq(decode_log(x.view()).unwrap().next, 19)
+            _ -> assert(false, "no log")
+        settle(b) match
+            NotFound(why) -> assert_eq(why, "no such job")
+            _ -> assert(false, "not a 404")
+        settle(a) match
+            Body(x) -> assert_eq(decode_status(x.view()).unwrap().host, Some("fixture-mac"))
+            _ -> assert(false, "no status"))
+
+// A failure on the thread — nothing listening — comes back as `Failed` with its reason.
+@test
+private an_exchange_with_nobody_there_fails_with_the_reason()
+    val at = ipv4(127, 0, 0, 1, 0)
+    val s = socket(at).unwrap()
+
+    s.bind(at).unwrap()
+
+    val port = s.local().unwrap().port()
+
+    s.close().unwrap()
+
+    settle(start(Endpoint("127.0.0.1", port), STATUS_PATH, TOKEN).unwrap()) match
+        Failed(why) -> assert(why.starts_with("cannot reach"))
+        _ -> assert(false, "not a failure")
+
+@test
+private the_request_names_the_host_and_carries_the_token()
+    val text = request_text(Endpoint("10.0.0.5", 7177), "/v1/jobs", TOKEN)
+
+    assert(text.starts_with("GET /v1/jobs HTTP/1.1\r\n"))
+    assert(text.contains("\r\nHost: 10.0.0.5:7177\r\n"))
+    assert(text.contains("\r\nAuthorization: Bearer abcdefghijklmnopqrstuvwx27\r\n"))
+    assert(text.ends_with("\r\n\r\n"))

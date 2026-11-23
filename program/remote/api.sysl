@@ -1,0 +1,254 @@
+// marshal's remote API, v1: the shapes its answers come in, read out of JSON.
+//
+// **Read leniently where a newer marshal might differ, strictly where it cannot.** A field marshal
+// does not track is `null`, and one this side has never heard of is ignored; a field left out
+// altogether is read as `null` too, since the difference tells a phone nothing it could act on. A
+// state this side does not know is kept by name and shown as written rather than refused, so a v1
+// phone keeps working against a marshal that has learned a sixth state. What is refused is a value
+// of the wrong shape — a string where a number belongs — because that is a broken server or a broken
+// contract, and showing a number made up in its place would hide it.
+//
+// **A body is read as UTF-8 with every ill-formed run replaced by U+FFFD before it is parsed.**
+// marshal promises that already of a log's `text`; doing it here as well means a byte it missed costs
+// one replacement character rather than the whole answer.
+
+module remote
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.{Json, parse}
+import sysl.text.from_utf8_lossy
+
+/** Where a job is in its life. The five v1 names, and any other kept as marshal wrote it. */
+enum State derives Eq
+    Queued
+    Running
+    Exited
+    Killed
+    Timeout
+    Other(name: string)
+
+    /** The word to show, which is marshal's own. */
+    name(self) -> string = self match
+        Queued -> "queued"
+        Running -> "running"
+        Exited -> "exited"
+        Killed -> "killed"
+        Timeout -> "timeout"
+        Other(n) -> n
+
+    /** Whether the job is over, so its log can only grow to an end it has already reached. */
+    is_over(self) -> bool = self match
+        Queued -> false
+        Running -> false
+        Other(_) -> false
+        _ -> true
+
+state_of(name: string) -> State = name match
+    "queued" -> Queued
+    "running" -> Running
+    "exited" -> Exited
+    "killed" -> Killed
+    "timeout" -> Timeout
+    _ -> Other(name)
+
+/** One job, as `/v1/jobs` and `/v1/jobs/{id}` answer it. Every field but `id` and `state` may be
+ * `null`, so every one of them is an `Option`. */
+struct Job derives Eq
+    id: long
+    label: Option[string]
+    kind: Option[string]
+    dir: Option[string]
+    state: State
+    // marshal's own word for the state where `state` folds several into one — `held` under
+    // `queued`, `lost` and `dependency failed` under `killed` — shown beside it.
+    detail: Option[string]
+    landing: Option[bool]
+    // Fractional: a job may hold 1.25 units.
+    units: Option[real]
+    mem_bytes: Option[long]
+    submitted: Option[string]
+    started: Option[string]
+    ended: Option[string]
+    elapsed_s: Option[long]
+    deadline_s: Option[long]
+    exit: Option[long]
+end Job
+
+/** `/v1/status`: the machine's budget and how busy it is. */
+struct Status derives Eq
+    version: Option[string]
+    host: Option[string]
+    units_used: Option[real]
+    units_total: Option[real]
+    mem_used: Option[long]
+    mem_total: Option[long]
+    running: Option[long]
+    queued: Option[long]
+end Status
+
+/** One piece of a log: the bytes from `from` to `next`, and whether that was the end of a job that
+ * is over. */
+struct LogChunk derives Eq
+    from: long
+    next: long
+    done: bool
+    text: string
+
+/** A body as JSON, after replacing whatever is not UTF-8. */
+private document(body: []const u8) -> Result[Json, string] = parse(from_utf8_lossy(body)) match
+    Ok(j) -> Ok(j)
+    Err(e) -> Err(s"marshal's answer is not JSON: ${e}")
+
+private object(j: Json, what: string) -> Result[Json, string] = j match
+    Json.Obj(_) -> Ok(j)
+    _ -> Err(s"marshal's answer is not ${what}")
+
+// A member that may be null or absent, each in the shape it has to be.
+
+private opt_str(o: Json, key: string) -> Result[Option[string], string] = o.get(key) match
+    None -> Ok(None)
+    Some(Json.Null) -> Ok(None)
+    Some(Json.Str(s)) -> Ok(Some(s))
+    Some(_) -> Err(s"'${key}' is not a string")
+
+private opt_long(o: Json, key: string) -> Result[Option[long], string] = o.get(key) match
+    None -> Ok(None)
+    Some(Json.Null) -> Ok(None)
+    Some(Json.Int(n)) -> Ok(Some(n))
+    Some(_) -> Err(s"'${key}' is not a whole number")
+
+private opt_bool(o: Json, key: string) -> Result[Option[bool], string] = o.get(key) match
+    None -> Ok(None)
+    Some(Json.Null) -> Ok(None)
+    Some(Json.Bool(b)) -> Ok(Some(b))
+    Some(_) -> Err(s"'${key}' is not true or false")
+
+// A number that may have a fraction; a whole one is the same number.
+private opt_real(o: Json, key: string) -> Result[Option[real], string] = o.get(key) match
+    None -> Ok(None)
+    Some(Json.Null) -> Ok(None)
+    Some(Json.Int(n)) -> Ok(Some(real(n)))
+    Some(Json.Real(x)) -> Ok(Some(x))
+    Some(_) -> Err(s"'${key}' is not a number")
+
+// The object under `key`, or `Null` where it is null or absent, so every member read from it is too.
+private inside(o: Json, key: string) -> Result[Json, string] = o.get(key) match
+    None -> Ok(Json.Null)
+    Some(Json.Null) -> Ok(Json.Null)
+    Some(j) -> j match
+        Json.Obj(_) -> Ok(j)
+        _ -> Err(s"'${key}' is not an object")
+
+/** One job out of its JSON object. */
+job_of(o: Json) -> Result[Job, string]
+    object(o, "a job")?
+
+    val id = opt_long(o, "id")? match
+        Some(n) -> n
+        None -> return Err("a job has no 'id'")
+
+    val state = opt_str(o, "state")? match
+        Some(s) -> state_of(s)
+        None -> Other("unknown")
+
+    Ok(Job(id, opt_str(o, "label")?, opt_str(o, "kind")?, opt_str(o, "dir")?, state,
+           opt_str(o, "detail")?, opt_bool(o, "landing")?, opt_real(o, "units")?, opt_long(o, "mem_bytes")?,
+           opt_str(o, "submitted")?, opt_str(o, "started")?, opt_str(o, "ended")?,
+           opt_long(o, "elapsed_s")?, opt_long(o, "deadline_s")?, opt_long(o, "exit")?))
+end job_of
+
+/** `/v1/jobs`: running and queued, then the last fifty finished, in marshal's order. */
+decode_jobs(body: []const u8) -> Result[Buf[Job], string]
+    val d = object(document(body)?, "a job list")?
+
+    val list = d.get("jobs") match
+        Some(j) -> j
+        None -> return Err("marshal's answer has no 'jobs'")
+
+    list match
+        Json.Arr(_) -> ()
+        _ -> return Err("'jobs' is not a list")
+
+    var out: Buf[Job] = buf()
+
+    for i in 0..<list.len()
+        out.push(job_of(list.at(i).unwrap())?)
+
+    Ok(out)
+end decode_jobs
+
+/** `/v1/jobs/{id}`. */
+decode_job(body: []const u8) -> Result[Job, string] = job_of(document(body)?)
+
+/** `/v1/status`. */
+decode_status(body: []const u8) -> Result[Status, string]
+    val d = object(document(body)?, "a status")?
+
+    val units = inside(d, "units")?
+    val mem = inside(d, "mem")?
+    val jobs = inside(d, "jobs")?
+
+    Ok(Status(opt_str(d, "version")?, opt_str(d, "host")?, opt_real(units, "used")?,
+              opt_real(units, "total")?, opt_long(mem, "used_bytes")?, opt_long(mem, "total_bytes")?,
+              opt_long(jobs, "running")?, opt_long(jobs, "queued")?))
+
+/** `/v1/jobs/{id}/log`. Every member is required here: a piece of log missing its offsets cannot be
+ * placed, and one missing `done` cannot say whether to keep asking. */
+decode_log(body: []const u8) -> Result[LogChunk, string]
+    val d = object(document(body)?, "a piece of log")?
+
+    val from = opt_long(d, "from")?.ok_or("a piece of log has no 'from'")?
+    val next = opt_long(d, "next")?.ok_or("a piece of log has no 'next'")?
+    val done = opt_bool(d, "done")?.ok_or("a piece of log has no 'done'")?
+    val text = opt_str(d, "text")?.unwrap_or("")
+
+    if next < from then return Err(s"a piece of log ends at ${next}, before it starts at ${from}")
+
+    Ok(LogChunk(from, next, done, text))
+end decode_log
+
+/** An error answer's `error`, or the status line's words where the body says nothing usable. */
+decode_error(body: []const u8, status: int) -> string = document(body) match
+    Ok(d) -> opt_str(d, "error") match
+        Ok(Some(e)) -> e
+        _ -> s"HTTP ${status}"
+    Err(_) -> s"HTTP ${status}"
+
+// ## What a row shows
+
+/** Seconds as a person reads a duration: `45s`, `3m07s`, `2h05m`. */
+elapsed_text(s: long) -> string
+    if s < 0 then return "–"
+    if s < 60 then return s"${s}s"
+    if s < 3600 then return s"${s / 60}m${two(s % 60)}s"
+
+    s"${s / 3600}h${two(s / 60 % 60)}m"
+
+private two(n: long) -> string = if n < 10 then s"0${n}" else s"${n}"
+
+/** The exit code, or a dash while there is none. */
+exit_text(e: Option[long]) -> string = e match
+    Some(n) -> s"${n}"
+    None -> "–"
+
+/** The state, with marshal's own word beside it where it has one that says more: `killed (lost)`,
+ * `queued (held)`. A detail that only repeats the state is not shown twice. */
+state_text(j: Job) -> string = j.detail match
+    Some(d) -> if d.len == 0 || d == j.state.name() then j.state.name() else s"${j.state.name()} (${d})"
+    None -> j.state.name()
+
+/** Units as marshal counts them: whole where they are whole, to two places where they are not. */
+units_text(u: real) -> string
+    val hundredths = long(u * 100.0 + 0.5)
+
+    if hundredths % 100 == 0 then return s"${hundredths / 100}"
+
+    val cents = hundredths % 100
+    val tail = if cents % 10 == 0 then s"${cents / 10}" else two(cents)
+
+    s"${hundredths / 100}.${tail}"
+
+/** The label, or the job's number where it has none. */
+title(j: Job) -> string = j.label match
+    Some(l) -> if l.len > 0 then l else s"#${j.id}"
+    None -> s"#${j.id}"

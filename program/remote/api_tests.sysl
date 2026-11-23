@@ -1,0 +1,282 @@
+// Every shape of the v1 contract, read the way marshal writes it — and the ways a body can be wrong.
+
+module remote
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// The contract's own example job, byte for byte apart from the elided directory.
+private const EXAMPLE: string = "{\"id\":9150, \"label\":\"train-0133b\", \"kind\":\"test\", \"dir\":\"/Users/ed/dev\", \"state\":\"running\", \"detail\":null, \"landing\":false, \"units\":4, \"mem_bytes\":0, \"submitted\":\"2026-11-23T10:00:00Z\", \"started\":\"2026-11-23T10:00:05Z\", \"ended\":null, \"elapsed_s\":1421, \"deadline_s\":7200, \"exit\":null}"
+
+// A body holding `before`, one byte that cannot start UTF-8, then `after`.
+private with_bad_byte(before: string, after: string) -> Buf[u8]
+    var b: Buf[u8] = buf()
+
+    b.extend(before.bytes)
+    b.push(0xFF)
+    b.extend(after.bytes)
+    b
+
+@test
+private the_contracts_example_job_reads_whole()
+    val j = decode_job(EXAMPLE.bytes).unwrap()
+
+    assert_eq(j.id, 9150)
+    assert_eq(j.label, Some("train-0133b"))
+    assert_eq(j.kind, Some("test"))
+    assert_eq(j.dir, Some("/Users/ed/dev"))
+    assert_eq(j.state, Running)
+    assert_eq(j.landing, Some(false))
+    assert_eq(j.detail, None)
+    assert_eq(j.units, Some(4.0))
+    assert_eq(j.mem_bytes, Some(0))
+    assert_eq(j.submitted, Some("2026-11-23T10:00:00Z"))
+    assert_eq(j.started, Some("2026-11-23T10:00:05Z"))
+    assert_eq(j.ended, None)
+    assert_eq(j.elapsed_s, Some(1421))
+    assert_eq(j.deadline_s, Some(7200))
+    assert_eq(j.exit, None)
+
+// A queued job has not started, so `started`, `ended`, `elapsed_s` and `exit` are all null; and a
+// field marshal does not track is null too. Every one reads as `None`, none as a made-up zero.
+@test
+private every_null_is_none_and_not_zero()
+    val body = "{\"id\":1,\"label\":null,\"kind\":null,\"dir\":null,\"state\":\"queued\",\"detail\":null,\"landing\":null,\"units\":null,\"mem_bytes\":null,\"submitted\":null,\"started\":null,\"ended\":null,\"elapsed_s\":null,\"deadline_s\":null,\"exit\":null}"
+    val j = decode_job(body.bytes).unwrap()
+
+    assert_eq(j, Job(1, None, None, None, Queued, None, None, None, None, None, None, None, None, None, None))
+    assert_eq(title(j), "#1")
+    assert_eq(exit_text(j.exit), "–")
+
+// A field left out is read as null, so an older or leaner marshal still lists.
+@test
+private a_missing_field_reads_as_null()
+    val j = decode_job("{\"id\":7,\"state\":\"exited\",\"exit\":3}".bytes).unwrap()
+
+    assert_eq(j.state, Exited)
+    assert_eq(j.exit, Some(3))
+    assert_eq(j.label, None)
+    assert_eq(j.elapsed_s, None)
+
+// A negative exit code is a signal's, and stays negative.
+@test
+private an_exit_code_keeps_its_sign()
+    assert_eq(decode_job("{\"id\":7,\"state\":\"killed\",\"exit\":-9}".bytes).unwrap().exit, Some(-9))
+
+@test
+private every_v1_state_has_its_variant()
+    assert_eq(state_of("queued"), Queued)
+    assert_eq(state_of("running"), Running)
+    assert_eq(state_of("exited"), Exited)
+    assert_eq(state_of("killed"), Killed)
+    assert_eq(state_of("timeout"), Timeout)
+
+// A state v1 does not name is kept and shown as written, and counted as not over — so a job in it
+// keeps its log followed rather than abandoned.
+@test
+private an_unknown_state_is_kept_by_name()
+    val j = decode_job("{\"id\":2,\"state\":\"paused\"}".bytes).unwrap()
+
+    assert_eq(j.state, Other("paused"))
+    assert_eq(j.state.name(), "paused")
+    assert(!j.state.is_over())
+
+@test
+private a_job_with_no_state_is_unknown_rather_than_refused()
+    assert_eq(decode_job("{\"id\":2,\"state\":null}".bytes).unwrap().state, Other("unknown"))
+
+@test
+private only_the_three_endings_are_over()
+    assert(!Queued.is_over())
+    assert(!Running.is_over())
+    assert(Exited.is_over())
+    assert(Killed.is_over())
+    assert(Timeout.is_over())
+
+@test
+private an_empty_list_is_an_empty_list()
+    assert_eq(decode_jobs("{\"jobs\":[]}".bytes).unwrap().len(), 0)
+
+@test
+private a_list_keeps_marshals_order()
+    val body = "{\"jobs\":[{\"id\":3,\"state\":\"running\"},{\"id\":4,\"state\":\"queued\"},{\"id\":2,\"state\":\"exited\",\"exit\":0}]}"
+    val jobs = decode_jobs(body.bytes).unwrap()
+
+    assert_eq(jobs.len(), 3)
+    assert_eq(jobs[0].id, 3)
+    assert_eq(jobs[1].state, Queued)
+    assert_eq(jobs[2].exit, Some(0))
+
+// One bad job refuses the list: a half-list would look complete.
+@test
+private one_broken_job_refuses_the_list()
+    assert(decode_jobs("{\"jobs\":[{\"id\":3,\"state\":\"running\"},{\"state\":\"queued\"}]}".bytes).is_err())
+
+@test
+private a_list_that_is_not_one_is_refused()
+    assert_eq(decode_jobs("{\"jobs\":{}}".bytes), Err("'jobs' is not a list"))
+    assert_eq(decode_jobs("{}".bytes), Err("marshal's answer has no 'jobs'"))
+    assert_eq(decode_jobs("[]".bytes), Err("marshal's answer is not a job list"))
+
+// A number where a string belongs, or a string where a number does, is a broken server and is said
+// so, naming the field.
+@test
+private a_field_of_the_wrong_shape_is_refused_by_name()
+    assert_eq(decode_job("{\"id\":\"9150\",\"state\":\"running\"}".bytes), Err("'id' is not a whole number"))
+    assert_eq(decode_job("{\"id\":1,\"state\":4}".bytes), Err("'state' is not a string"))
+    assert_eq(decode_job("{\"id\":1,\"state\":\"exited\",\"landing\":\"no\"}".bytes),
+              Err("'landing' is not true or false"))
+    assert_eq(decode_job("{\"id\":1,\"state\":\"running\",\"elapsed_s\":1.5}".bytes),
+              Err("'elapsed_s' is not a whole number"))
+
+@test
+private a_body_that_is_not_json_says_so()
+    val r = decode_jobs("<html>".bytes)
+
+    assert(r.is_err())
+    assert(r.unwrap_err().starts_with("marshal's answer is not JSON"))
+
+// marshal replaces invalid UTF-8 in a log; a byte it missed, anywhere in a body, costs one U+FFFD
+// rather than the whole answer.
+@test
+private invalid_utf8_in_a_label_is_replaced_not_refused()
+    val body = with_bad_byte("{\"jobs\":[{\"id\":5,\"state\":\"running\",\"label\":\"a", "b\"}]}")
+
+    assert_eq(decode_jobs(body.view()).unwrap()[0].label, Some("a\u{FFFD}b"))
+
+@test
+private invalid_utf8_in_log_text_is_replaced()
+    val body = with_bad_byte("{\"from\":0,\"next\":3,\"done\":false,\"text\":\"a", "b\"}")
+
+    assert_eq(decode_log(body.view()).unwrap(), LogChunk(0, 3, false, "a\u{FFFD}b"))
+
+// What marshal itself sends for a replaced byte: the character, escaped. The offsets still count
+// the raw log's bytes, so `next` is 3 for one bad byte between two good ones, not 5.
+@test
+private an_escaped_replacement_character_reads_as_itself()
+    val c = decode_log("{\"from\":10,\"next\":13,\"done\":true,\"text\":\"a\\ufffdb\"}".bytes).unwrap()
+
+    assert_eq(c.text, "a\u{FFFD}b")
+    assert_eq(c.next - c.from, 3)
+    assert(c.done)
+
+@test
+private a_log_piece_needs_its_offsets_and_done()
+    assert_eq(decode_log("{\"next\":3,\"done\":false,\"text\":\"\"}".bytes), Err("a piece of log has no 'from'"))
+    assert_eq(decode_log("{\"from\":0,\"done\":false,\"text\":\"\"}".bytes), Err("a piece of log has no 'next'"))
+    assert_eq(decode_log("{\"from\":0,\"next\":0,\"text\":\"\"}".bytes), Err("a piece of log has no 'done'"))
+    assert_eq(decode_log("{\"from\":9,\"next\":3,\"done\":false,\"text\":\"\"}".bytes),
+              Err("a piece of log ends at 3, before it starts at 9"))
+
+@test
+private an_empty_log_piece_is_fine()
+    assert_eq(decode_log("{\"from\":0,\"next\":0,\"done\":false,\"text\":\"\"}".bytes).unwrap(),
+              LogChunk(0, 0, false, ""))
+
+@test
+private the_status_reads_every_nested_count()
+    val body = "{\"version\":\"0.4.2\",\"host\":\"ed-mbp\",\"units\":{\"used\":5,\"total\":12},\"mem\":{\"used_bytes\":1024,\"total_bytes\":4096},\"jobs\":{\"running\":2,\"queued\":3}}"
+    val s = decode_status(body.bytes).unwrap()
+
+    assert_eq(s, Status(Some("0.4.2"), Some("ed-mbp"), Some(5.0), Some(12.0), Some(1024), Some(4096), Some(2), Some(3)))
+
+@test
+private a_status_with_nulls_inside_and_out()
+    val s = decode_status("{\"version\":null,\"host\":\"m\",\"units\":null,\"mem\":{\"used_bytes\":null,\"total_bytes\":8}}".bytes).unwrap()
+
+    assert_eq(s, Status(None, Some("m"), None, None, None, Some(8), None, None))
+
+@test
+private an_error_body_gives_its_reason()
+    assert_eq(decode_error("{\"error\":\"no such job\"}".bytes, 404), "no such job")
+    assert_eq(decode_error("{\"error\":\"unauthorized\"}".bytes, 401), "unauthorized")
+    assert_eq(decode_error("oops".bytes, 500), "HTTP 500")
+    assert_eq(decode_error("{\"error\":3}".bytes, 502), "HTTP 502")
+
+@test
+private a_duration_reads_as_a_person_says_it()
+    assert_eq(elapsed_text(0), "0s")
+    assert_eq(elapsed_text(59), "59s")
+    assert_eq(elapsed_text(60), "1m00s")
+    assert_eq(elapsed_text(187), "3m07s")
+    assert_eq(elapsed_text(3599), "59m59s")
+    assert_eq(elapsed_text(3600), "1h00m")
+    assert_eq(elapsed_text(7500), "2h05m")
+    assert_eq(elapsed_text(90000), "25h00m")
+    assert_eq(elapsed_text(-1), "–")
+
+@test
+private a_row_names_the_job_by_label_or_number()
+    val j = decode_job(EXAMPLE.bytes).unwrap()
+
+    assert_eq(title(j), "train-0133b")
+    assert_eq(title(decode_job("{\"id\":8,\"state\":\"running\",\"label\":\"\"}".bytes).unwrap()), "#8")
+    assert_eq(exit_text(Some(0)), "0")
+
+// ## `units` may be fractional, and `detail` says what `state` folded together
+
+@test
+private fractional_units_read_as_written()
+    val j = decode_job("{\"id\":3,\"state\":\"running\",\"detail\":null,\"units\":1.25}".bytes).unwrap()
+
+    assert_eq(j.units, Some(1.25))
+
+// A whole number written with no point is still a number of units, not a refusal.
+@test
+private whole_units_read_either_way()
+    assert_eq(decode_job("{\"id\":3,\"state\":\"running\",\"units\":4}".bytes).unwrap().units, Some(4.0))
+    assert_eq(decode_job("{\"id\":3,\"state\":\"running\",\"units\":4.0}".bytes).unwrap().units, Some(4.0))
+    assert_eq(decode_job("{\"id\":3,\"state\":\"running\",\"units\":\"4\"}".bytes), Err("'units' is not a number"))
+
+@test
+private the_status_budget_may_be_fractional()
+    val s = decode_status("{\"version\":\"1\",\"host\":\"m\",\"units\":{\"used\":2.5,\"total\":12},\"mem\":null,\"jobs\":null}".bytes).unwrap()
+
+    assert_eq(s.units_used, Some(2.5))
+    assert_eq(s.units_total, Some(12.0))
+    assert_eq(s.mem_total, None)
+
+@test
+private units_show_whole_or_to_two_places()
+    assert_eq(units_text(4.0), "4")
+    assert_eq(units_text(0.0), "0")
+    assert_eq(units_text(1.25), "1.25")
+    assert_eq(units_text(0.5), "0.5")
+    assert_eq(units_text(2.05), "2.05")
+    assert_eq(units_text(12.999), "13")
+
+// marshal's mapping: held is queued; lost and a failed dependency are killed. The word travels in
+// `detail`, and the row shows both.
+@test
+private the_detail_rides_beside_the_state()
+    val held = decode_job("{\"id\":1,\"state\":\"queued\",\"detail\":\"held\"}".bytes).unwrap()
+    val lost = decode_job("{\"id\":2,\"state\":\"killed\",\"detail\":\"lost\"}".bytes).unwrap()
+    val dep = decode_job("{\"id\":3,\"state\":\"killed\",\"detail\":\"dependency failed\"}".bytes).unwrap()
+
+    assert_eq(held.state, Queued)
+    assert_eq(held.detail, Some("held"))
+    assert_eq(state_text(held), "queued (held)")
+    assert_eq(state_text(lost), "killed (lost)")
+    assert_eq(state_text(dep), "killed (dependency failed)")
+    assert(lost.state.is_over())
+
+@test
+private a_null_or_repeating_detail_shows_the_state_alone()
+    val plain = decode_job("{\"id\":1,\"state\":\"running\",\"detail\":null}".bytes).unwrap()
+    val same = decode_job("{\"id\":1,\"state\":\"running\",\"detail\":\"running\"}".bytes).unwrap()
+    val empty = decode_job("{\"id\":1,\"state\":\"exited\",\"detail\":\"\"}".bytes).unwrap()
+
+    assert_eq(state_text(plain), "running")
+    assert_eq(state_text(same), "running")
+    assert_eq(state_text(empty), "exited")
+
+@test
+private a_detail_that_is_not_a_string_is_refused()
+    assert_eq(decode_job("{\"id\":1,\"state\":\"killed\",\"detail\":9}".bytes), Err("'detail' is not a string"))
+
+// A state outside v1 with a detail shows both, as written.
+@test
+private an_unknown_state_keeps_its_detail_too()
+    val j = decode_job("{\"id\":1,\"state\":\"paused\",\"detail\":\"by user\"}".bytes).unwrap()
+
+    assert_eq(state_text(j), "paused (by user)")

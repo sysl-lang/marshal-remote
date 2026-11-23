@@ -1,0 +1,381 @@
+// marshal-remote: the Mac's marshal jobs, on a phone, read-only.
+//
+// **Three screens.** *Connect* lists the Macs that announce `_marshal._tcp` on this network, takes a
+// typed `host:port` where multicast does not get through, and takes the token once. *Jobs* is
+// marshal's list, refreshed every few seconds. *Job* is one job and its log, followed by polling
+// `from=next` until marshal says the log is done.
+//
+// **Nothing here waits on the network.** Every request is an `Exchange` on a thread of its own,
+// looked at once a frame in `on_frame`, and what it brings back is written to a signal — which is
+// what makes the driver draw again. A 401 anywhere forgets the token and goes back to *Connect*,
+// since marshal refusing it means it was rotated or mistyped and only a new one helps.
+
+import remote.*
+import sh.sysl.skitter.{app_prefs, discover, discovery_generation, logcat, request_permission}
+import sh.sysl.skitter.{services, stop_discovery, Prefs, Service}
+import sh.sysl.ui.*
+import sh.sysl.ui_sdl.{app, run}
+import sysl.buf.{Buf, buf}
+import sysl.log.info
+
+const WANTED_W: int = 400
+const WANTED_H: int = 800
+
+const ADDRESS_FIELD: int = 1
+const TOKEN_FIELD: int = 2
+
+const SERVICE_TYPE: string = "_marshal._tcp"
+
+// How often the list and a job's own line are asked for again, in seconds.
+const REFRESH_S: real = 3.0
+
+// How many lines of a log are shown while it is followed.
+const FOLLOW_LINES: int = 60
+
+const CONNECT: int = 0
+const JOBS: int = 1
+const JOB: int = 2
+
+// ## The state
+//
+// The signals are what the screens read; `Session` is what only the loop reads — where marshal is,
+// the token, the request in flight, and the clocks.
+struct Model
+    screen: &Signal[int]
+    address: &Signal[string]
+    token_text: &Signal[string]
+    message: &Signal[string]
+    found: &Signal[int]
+    status: &Signal[Option[Status]]
+    jobs: &Signal[Buf[Job]]
+    job: &Signal[Option[Job]]
+    tail: &Signal[Tail]
+    list_offset: &Signal[int]
+    log_offset: &Signal[int]
+    follow: &Signal[bool]
+end Model
+
+struct Session
+    prefs: &Prefs
+    at: Option[Endpoint]
+    token: string
+    list: Option[Exchange]
+    detail: Option[Exchange]
+    log: Option[Exchange]
+    since_list: real
+    since_detail: real
+    log_wait: real
+    paused: bool
+end Session
+
+model(p: &Prefs) -> &Model =
+    Model(signal(CONNECT), signal(saved_address(p)), signal(""), signal(""), signal(0), signal(None),
+          signal(buf()), signal(None), signal(tail_of(0)), signal(0), signal(0), signal(true))
+
+// ## Moving between screens
+
+private go_jobs(m: &Model, s: &Session, at: Endpoint)
+    s.at = Some(at)
+    s.since_list = REFRESH_S
+    m.message.set("")
+    m.jobs.set(buf())
+    m.status.set(None)
+    m.screen.set(JOBS)
+    stop_discovery()
+
+private go_connect(m: &Model, s: &Session, why: string)
+    s.at = None
+    s.list = None
+    s.detail = None
+    s.log = None
+    m.message.set(why)
+    m.screen.set(CONNECT)
+    discover(SERVICE_TYPE)
+
+private open_job(m: &Model, s: &Session, j: Job)
+    m.job.set(Some(j))
+    m.tail.set(tail_of(j.id))
+    m.log_offset.set(0)
+    s.log = None
+    s.log_wait = 0.0
+    s.since_detail = 0.0
+    m.screen.set(JOB)
+
+// The token from the field if one was typed, else the one kept; a typed one is kept once read.
+private take_token(m: &Model, s: &Session) -> bool
+    val typed = m.token_text.read()
+
+    if typed.len == 0
+        if s.token.len == 0
+            m.message.set("paste the token `marshal remote token` prints on the Mac")
+            return false
+        return true
+
+    parse_token(typed) match
+        Ok(t) ->
+            s.token = t
+            save_token(s.prefs, t)
+            m.token_text.set("")
+            true
+        Err(why) ->
+            m.message.set(why)
+            false
+
+private connect_typed(m: &Model, s: &Session)
+    if !take_token(m, s) then return
+
+    parse_endpoint(m.address.read()) match
+        Ok(at) ->
+            save_address(s.prefs, m.address.read())
+            go_jobs(m, s, at)
+        Err(why) -> m.message.set(why)
+
+private connect_found(m: &Model, s: &Session, found: Service)
+    if take_token(m, s) then go_jobs(m, s, Endpoint(found.host, found.port))
+
+// ## The loop's work, once a frame
+
+private unauthorized(m: &Model, s: &Session)
+    forget_token(s.prefs)
+    s.token = ""
+    go_connect(m, s, "marshal refused the token — paste the one `marshal remote token` prints now")
+
+// The list: its answer taken when there is one, and asked again every `REFRESH_S`.
+private tick_list(m: &Model, s: &Session, at: Endpoint, dt: real)
+    s.list match
+        Some(x) -> x.poll() match
+            Some(Body(b)) ->
+                s.list = None
+                if x.path == JOBS_PATH
+                    decode_jobs(b.view()) match
+                        Ok(jobs) ->
+                            m.jobs.set(jobs)
+                            m.message.set("")
+                        Err(why) -> m.message.set(why)
+                    // The status follows the list, one request behind it.
+                    s.list = start(at, STATUS_PATH, s.token).ok()
+                else
+                    decode_status(b.view()) match
+                        Ok(st) -> m.status.set(Some(st))
+                        Err(why) -> m.message.set(why)
+            Some(Unauthorized) -> unauthorized(m, s)
+            Some(NotFound(why)) ->
+                s.list = None
+                m.message.set(why)
+            Some(Failed(why)) ->
+                s.list = None
+                m.message.set(why)
+            None -> ()
+        None ->
+            s.since_list += dt
+            if s.since_list >= REFRESH_S
+                s.since_list = 0.0
+                s.list = start(at, JOBS_PATH, s.token).ok()
+end tick_list
+
+// The open job's own line, refreshed so its state and elapsed time move.
+private tick_detail(m: &Model, s: &Session, at: Endpoint, id: long, dt: real)
+    s.detail match
+        Some(x) -> x.poll() match
+            Some(Body(b)) ->
+                s.detail = None
+                decode_job(b.view()) match
+                    Ok(j) -> if j.id == id then m.job.set(Some(j))
+                    Err(why) -> m.message.set(why)
+            Some(Unauthorized) -> unauthorized(m, s)
+            Some(NotFound(why)) ->
+                s.detail = None
+                m.message.set(s"#${id}: ${why}")
+            Some(Failed(why)) ->
+                s.detail = None
+                m.message.set(why)
+            None -> ()
+        None ->
+            s.since_detail += dt
+            if s.since_detail >= REFRESH_S
+                s.since_detail = 0.0
+                s.detail = start(at, job_path(id), s.token).ok()
+end tick_detail
+
+// The log: each answer spliced on at `next`, and the next request timed by `wait_after`.
+private tick_log(m: &Model, s: &Session, at: Endpoint, dt: real)
+    val t = m.tail.read()
+
+    if t.done then return
+
+    s.log match
+        Some(x) -> x.poll() match
+            Some(Body(b)) ->
+                s.log = None
+                decode_log(b.view()) match
+                    Ok(c) -> extend(t, c) match
+                        Ok(more) ->
+                            if more.text != t.text || more.done != t.done then m.tail.set(more)
+                            s.log_wait = wait_after(c) match
+                                Some(ms) -> real(ms) / 1000.0
+                                None -> 0.0
+                        // A late answer to an earlier request: dropped, and the next one asked.
+                        Err(_) -> s.log_wait = 0.0
+                    Err(why) -> m.message.set(why)
+            Some(Unauthorized) -> unauthorized(m, s)
+            Some(NotFound(why)) ->
+                s.log = None
+                m.message.set(why)
+            Some(Failed(why)) ->
+                s.log = None
+                s.log_wait = REFRESH_S
+                m.message.set(why)
+            None -> ()
+        None ->
+            s.log_wait -= dt
+            if s.log_wait <= 0.0 then s.log = start(at, log_path(t), s.token).ok()
+end tick_log
+
+private frame(m: &Model, s: &Session, dt: real)
+    if s.paused then return
+
+    if m.screen.read() == CONNECT
+        val g = discovery_generation()
+
+        if g != m.found.read() then m.found.set(g)
+        return
+
+    val at = s.at match
+        Some(a) -> a
+        None -> return
+
+    tick_list(m, s, at, dt)
+
+    if m.screen.read() == JOB
+        m.job.read() match
+            Some(j) ->
+                tick_detail(m, s, at, j.id, dt)
+                tick_log(m, s, at, dt)
+            None -> ()
+
+// ## The screens
+
+private connect_screen(m: &Model, s: &Session) -> &View
+    var found: Buf[&View] = buf()
+
+    for sv in services()
+        found.push(button(s"${sv.name} — ${sv.host}:${sv.port}", () -> connect_found(m, s, sv)))
+
+    if found.len() == 0 then found.push(text("looking for marshal on this network…"))
+
+    val token_hint = if s.token.len == 0 then "token from `marshal remote token`" else "token kept — paste to replace"
+
+    column(spacing = 10):
+        text("marshal").padding(4)
+        column(found.view(), 8)
+        divider()
+        text("or type its address")
+        text_field(m.address, ADDRESS_FIELD, 320, "192.168.1.20:7177")
+        text_field(m.token_text, TOKEN_FIELD, 320, token_hint)
+        button("Connect", () -> connect_typed(m, s))
+        paragraph(m.message.read())
+end connect_screen
+
+private header(m: &Model, s: &Session) -> &View
+    val where = s.at match
+        Some(a) -> a.text()
+        None -> ""
+
+    val line = m.status.read() match
+        Some(st) ->
+            val host = st.host.unwrap_or(where)
+            val units = st.units_used match
+                Some(u) -> s"${units_text(u)}/${units_text(st.units_total.unwrap_or(0.0))} units"
+                None -> ""
+            s"${host}  ${units}  ${st.running.unwrap_or(0)} running, ${st.queued.unwrap_or(0)} queued"
+        None -> where
+
+    text(line).padding(4)
+
+private row_of(j: Job) -> []string = [title(j), state_text(j), elapsed_text(j.elapsed_s.unwrap_or(-1)), exit_text(j.exit)]
+
+private jobs_screen(m: &Model, s: &Session) -> &View
+    val jobs = m.jobs.read()
+    var rows: Buf[[]string] = buf()
+
+    for j in jobs
+        rows.push(row_of(j))
+
+    val list = table([flex_col("job"), col("state"), col("time", true), col("exit", true)], rows.view(),
+                     m.list_offset, 600, Some(i -> if i < jobs.len() then open_job(m, s, jobs[i])))
+
+    column(spacing = 8):
+        row([header(m, s), spacer(), button("Macs", () -> go_connect(m, s, ""), .Secondary)], 8)
+        list.flex()
+        paragraph(m.message.read())
+end jobs_screen
+
+// The last `n` lines of `text`.
+private last_lines(text: string, n: int) -> string
+    var seen = 0
+    var at = text.len
+
+    while at > 0
+        if text.bytes[at - 1] == u8('\n') && at != text.len
+            seen += 1
+            if seen == n then return text[at..<text.len]
+        at -= 1
+
+    text
+
+private job_screen(m: &Model, s: &Session) -> &View
+    val j = m.job.read() match
+        Some(j) -> j
+        None -> return text("no job")
+
+    val t = m.tail.read()
+    val shown = if m.follow.read() then last_lines(t.text, FOLLOW_LINES) else t.text
+    val ended = if t.done then "  — end of log" else ""
+
+    column(spacing = 8):
+        row([button("Jobs", () -> m.screen.set(JOBS), .Secondary), text(s"#${j.id} ${title(j)}").padding(4)], 8)
+        text(s"${state_text(j)}  ${elapsed_text(j.elapsed_s.unwrap_or(-1))}  exit ${exit_text(j.exit)}${ended}")
+        row([text("follow").padding(2), switch(m.follow), spacer()], 8)
+        scroll(paragraph(shown), m.log_offset).flex()
+        paragraph(m.message.read())
+end job_screen
+
+screen(m: &Model, s: &Session) -> &View
+    m.found.read()
+
+    val body = m.screen.read() match
+        CONNECT -> connect_screen(m, s)
+        JOBS -> jobs_screen(m, s)
+        _ -> job_screen(m, s)
+
+    body.padding(10).restyle(_ -> dark())
+
+@export("SDL_main")
+sdl_main(argc: i32, argv: **u8) -> i32
+    logcat("marshal-remote")
+
+    val p = app_prefs("sh.sysl", "marshal-remote")
+    val m = model(p)
+    val s: &Session = Session(p, None, saved_token(p).unwrap_or(""), None, None, None, 0.0, 0.0, 0.0, false)
+
+    // Asked, not required: browsing works without it on most phones, and the typed address is
+    // there for the rest.
+    request_permission("discovery", ok -> ())
+    discover(SERVICE_TYPE)
+    info("marshal-remote started", [])
+
+    val ran = run(app("marshal", () -> screen(m, s), () -> 0x12141C, WANTED_W, WANTED_H,
+            on_frame = dt -> frame(m, s, dt),
+            on_pause = () ->
+                s.paused = true
+                stop_discovery(),
+            on_resume = () ->
+                s.paused = false
+                if m.screen.read() == CONNECT then discover(SERVICE_TYPE)))
+
+    ran match
+        Ok(_) -> 0
+        Err(why) ->
+            sysl.log.error(why, [])
+            1
+end sdl_main

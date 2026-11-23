@@ -1,0 +1,58 @@
+// The token: how a typed one is read, how it is kept, and the header it becomes.
+
+module remote
+@tests
+
+import sh.sysl.skitter.prefs_in
+import sysl.fs.{make_temp_dir, remove_dir_all}
+
+private const GOOD: string = "abcdefghijklmnopqrstuvwx27"
+
+@test
+private a_token_as_printed_reads_as_itself()
+    assert_eq(parse_token(GOOD), Ok(GOOD))
+
+@test
+private a_pasted_token_loses_its_spaces_and_capitals()
+    assert_eq(parse_token("  ABCDEFGH ijklmnop QRSTUVWX 27\n"), Ok(GOOD))
+
+@test
+private a_token_of_the_wrong_length_is_refused()
+    assert_eq(parse_token("abc"), Err("a token is 26 characters; that was 3"))
+    assert_eq(parse_token(GOOD + "a"), Err("a token is 26 characters; that was 27"))
+    assert_eq(parse_token(""), Err("a token is 26 characters; that was 0"))
+
+// base32's alphabet has no 0, 1, 8 or 9 — the digits that look like letters.
+@test
+private a_character_outside_base32_is_refused()
+    val why = "a token holds only the letters a to z and the digits 2 to 7"
+
+    assert_eq(parse_token("abcdefghijklmnopqrstuvwx01"), Err(why))
+    assert_eq(parse_token("abcdefghijklmnopqrstuvwx89"), Err(why))
+    assert_eq(parse_token("abcdefghijklmnopqrstuvwx-2"), Err(why))
+
+@test
+private the_header_is_a_bearer_token()
+    assert_eq(authorization(GOOD), "Authorization: Bearer abcdefghijklmnopqrstuvwx27")
+
+@test
+private a_token_is_kept_until_it_is_forgotten()
+    val dir = make_temp_dir("marshal-remote-token").unwrap()
+    val p = prefs_in(dir)
+
+    assert_eq(saved_token(p), None)
+    save_token(p, GOOD)
+    assert_eq(saved_token(prefs_in(dir)), Some(GOOD))
+    forget_token(p)
+    assert_eq(saved_token(prefs_in(dir)), None)
+    remove_dir_all(dir).unwrap()
+
+@test
+private the_typed_address_is_kept_beside_it()
+    val dir = make_temp_dir("marshal-remote-address").unwrap()
+    val p = prefs_in(dir)
+
+    assert_eq(saved_address(p), "")
+    save_address(p, "10.0.0.5:7177")
+    assert_eq(saved_address(prefs_in(dir)), "10.0.0.5:7177")
+    remove_dir_all(dir).unwrap()

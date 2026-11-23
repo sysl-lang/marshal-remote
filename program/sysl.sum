@@ -1,0 +1,17 @@
+github.com/sysl-lang/llhttp v0.2.5 sha256:818905ee2d5835cca5d4b6fcc3cff15cf0548432482bfd6259ec4cba330bb84e
+github.com/sysl-lang/parsing v0.14.1 sha256:a8da830d00560772bc997c0f58d61d22a65fdcabd66c95c685528eb241c08038
+github.com/sysl-lang/parsing v0.14.2 sha256:6a71afa1772c34482ca86d0d1af334e49f2fc19cf88356028b86b17335a42bcb
+github.com/sysl-lang/plutovg v0.2.8 sha256:9f0ff7c5a277fbcedacb7734339d564813577bbec346bd1731be4a1f819b1532
+github.com/sysl-lang/png v0.2.3 sha256:dfca3904935431bf4a72eb3335971b4944ee02489d443b064b507f610f0e6ebe
+github.com/sysl-lang/png v0.2.4 sha256:5cc0bad5b1aebba8e4a2c6a6a3523d9262843e21d45672a426826406ca1cb63b
+github.com/sysl-lang/sdl3 v0.3.24 sha256:ebc146f3729c58e3c8a1bdac7d4849d1f667f410eeb3027b1cd9cbb625540e98
+github.com/sysl-lang/sdl3 v0.3.25 sha256:a3b370f7b3919c82fbe71e69a9bd848a308c82c45c23cef9bdfe963d775f2405
+github.com/sysl-lang/sdl3 v0.3.27 sha256:009968ed7e555e168342590c9e34e1254f9338f03f736b1135da7a0fd8b8fd99
+github.com/sysl-lang/skitter v0.3.6 sha256:8432ab7c061648ad3f98448ca57ce7c6d7fc592c1ed45c85a392c0089db75afd
+github.com/sysl-lang/skitter v0.3.7 sha256:83749ba0ecb490497779fb6a4b9988bf8d11ab6e0940be00c357687a1e598abc
+github.com/sysl-lang/skitter v0.3.8 sha256:f0f6c5dcfdf985d6f71f723545182e4484b8ea8f556e261e47d9361c24592142
+github.com/sysl-lang/skitter ea6a4dbe085e335e11d335542913317158480a15 sha256:b4a30fadbbadad0a1972adda36c927150241ccdfccaf040bb6e8517cf0ca8056
+github.com/sysl-lang/syslui v0.2.6 sha256:2e585e0bdf7228080bccdc3fdfe30a7375323611ff5149ac9a596d0e3eb5827c
+github.com/sysl-lang/syslui-sdl v0.2.33 sha256:8163a2a99be0036c921e1e7b288c38c29911ea7ff74a08ea869a67b6ff487bc0
+github.com/sysl-lang/toml v0.1.5 sha256:5d618ec1c07ca104a8e5b4b7f90b25a1c413c3be836767c46a3065ebc9f527c1
+github.com/sysl-lang/toml v0.1.6 sha256:595e3811bb96904c8f3496a14c4afc175cea6e28810dfb983bb6df6f49ba0728

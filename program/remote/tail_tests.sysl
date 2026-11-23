@@ -1,0 +1,107 @@
+// The log-offset arithmetic: where the next request starts, what is kept, and when to ask again.
+
+module remote
+@tests
+
+import sysl.text.Search
+
+@test
+private a_tail_starts_at_byte_zero()
+    val t = tail_of(9150)
+
+    assert_eq(t.next, 0)
+    assert(!t.done)
+    assert_eq(log_path(t), "/v1/jobs/9150/log?from=0&max=65536")
+
+@test
+private the_next_request_starts_at_the_answers_next()
+    val t = extend(tail_of(4), LogChunk(0, 12, false, "hello\nworld\n")).unwrap()
+
+    assert_eq(t.next, 12)
+    assert_eq(t.text, "hello\nworld\n")
+    assert_eq(log_path(t), "/v1/jobs/4/log?from=12&max=65536")
+
+// The offsets are the raw log's: a replaced byte makes the text three bytes where the log had one,
+// and the next request still starts at `next`, not at `from` plus what arrived.
+@test
+private the_offset_is_marshals_not_the_texts_length()
+    val t = extend(tail_of(4), LogChunk(0, 3, false, "a\u{FFFD}b")).unwrap()
+
+    assert_eq(t.text.len, 5)
+    assert_eq(t.next, 3)
+
+@test
+private pieces_join_in_order()
+    val a = extend(tail_of(4), LogChunk(0, 4, false, "one\n")).unwrap()
+    val b = extend(a, LogChunk(4, 8, false, "two\n")).unwrap()
+    val c = extend(b, LogChunk(8, 8, true, "")).unwrap()
+
+    assert_eq(c.text, "one\ntwo\n")
+    assert_eq(c.next, 8)
+    assert(c.done)
+
+// A late answer to an earlier request is refused, so nothing is shown twice.
+@test
+private a_piece_from_elsewhere_is_refused()
+    val a = extend(tail_of(4), LogChunk(0, 4, false, "one\n")).unwrap()
+
+    assert_eq(extend(a, LogChunk(0, 4, false, "one\n")), Err("a piece of log from 0, asked for 4"))
+    assert_eq(extend(a, LogChunk(6, 9, false, "xyz")), Err("a piece of log from 6, asked for 4"))
+
+@test
+private a_full_page_asks_again_at_once()
+    assert_eq(wait_after(LogChunk(0, LOG_PAGE, false, "")), Some(0))
+    assert_eq(wait_after(LogChunk(100, 100 + LOG_PAGE, false, "")), Some(0))
+
+@test
+private a_short_piece_asks_again_soon_and_an_empty_one_later()
+    assert_eq(wait_after(LogChunk(0, LOG_PAGE - 1, false, "")), Some(WRITING_MS))
+    assert_eq(wait_after(LogChunk(5, 6, false, "")), Some(WRITING_MS))
+    assert_eq(wait_after(LogChunk(5, 5, false, "")), Some(QUIET_MS))
+    assert(QUIET_MS > WRITING_MS)
+
+// `done` ends the polling whatever else the answer says — a full last page included.
+@test
+private done_asks_nothing_more()
+    assert_eq(wait_after(LogChunk(0, 0, true, "")), None)
+    assert_eq(wait_after(LogChunk(0, LOG_PAGE, true, "")), None)
+
+@test
+private a_short_log_is_kept_whole()
+    assert_eq(kept("abc"), ("abc", 0))
+
+private repeat(s: string, n: usize) -> string
+    var out = ""
+
+    for _ in 0..<n
+        out = out + s
+
+    out
+
+// Past the limit the front goes, and exactly enough of it.
+@test
+private a_long_log_keeps_its_end()
+    val (text, dropped) = kept(repeat("x", KEEP_BYTES + 10))
+
+    assert_eq(text.len, KEEP_BYTES)
+    assert_eq(dropped, 10)
+
+// A cut that would land inside a character moves forward to the next one, so what is kept is still
+// UTF-8: a three-byte `€` straddling the cut is dropped whole.
+@test
+private the_cut_lands_on_a_character()
+    val (text, dropped) = kept("€" + repeat("x", KEEP_BYTES - 1))
+
+    assert_eq(dropped, 3)
+    assert_eq(text.len, KEEP_BYTES - 1)
+    assert(!text.contains("€"))
+
+@test
+private what_was_dropped_adds_up()
+    val big = repeat("y", KEEP_BYTES)
+    val a = extend(tail_of(1), LogChunk(0, 4, false, "abcd")).unwrap()
+    val b = extend(a, LogChunk(4, 4 + long(KEEP_BYTES), false, big)).unwrap()
+
+    assert_eq(b.dropped, 4)
+    assert_eq(b.text, big)
+    assert_eq(b.next, 4 + long(KEEP_BYTES))

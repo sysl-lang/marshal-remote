@@ -1,0 +1,97 @@
+// One GET to marshal, start to finish: a socket, a request, a response read to its end.
+//
+// **Blocking, with a timeout on both directions**, because it runs on a thread of its own and a
+// phone that has walked out of Wi-Fi range must hear "timed out" rather than wait for ever. One
+// connection per request, closed after it: a request every few seconds is far below where keeping
+// a connection pays, and a fresh one never has to wonder whether the Mac dropped the last.
+//
+// **llhttp reads the response**, so a body framed by `Content-Length`, by chunks, or by the end of
+// the connection all arrive the same way, and a response that is not HTTP is refused with the reason
+// llhttp found rather than read as something it is not.
+
+module remote
+
+import sh.sysl.llhttp.{Event, response_parser}
+import sysl.buf.{Buf, buf}
+import sysl.net.{resolve, socket}
+
+/** How long a request may wait for the Mac, in each direction, in milliseconds. */
+const TIMEOUT_MS: int = 5000
+
+/** What came back: the status code and the body's bytes, exactly as sent. */
+struct Response
+    status: int
+    body: Buf[u8]
+
+// What the parser's handler writes as the response goes by. A box, so the handler and this file see
+// one value.
+private struct Reading
+    body: Buf[u8]
+    complete: bool
+
+/** The request line and headers for `path`. */
+request_text(to: Endpoint, path: string, token: string) -> string =
+    s"GET ${path} HTTP/1.1\r\nHost: ${to.text()}\r\n${authorization(token)}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+
+/** GETs `path` from marshal at `to`, carrying `token`. An `Err` says what went wrong in words a
+ * person can act on; an answer that is HTTP at all — a 401 or a 404 included — is an `Ok`. */
+get(to: Endpoint, path: string, token: string, timeout_ms: int = TIMEOUT_MS) -> Result[Response, string]
+    val found = resolve(to.host, to.port) match
+        Ok(a) -> a
+        Err(e) -> return Err(s"cannot find ${to.host}: ${e}")
+
+    if found.len() == 0 then return Err(s"cannot find ${to.host}")
+
+    val at = found[0]
+
+    val sock = socket(at) match
+        Ok(s) -> s
+        Err(e) -> return Err(s"no socket: ${e}")
+
+    defer sock.close().unwrap_or(())
+
+    sock.read_timeout(timeout_ms).unwrap_or(())
+    sock.write_timeout(timeout_ms).unwrap_or(())
+
+    sock.connect(at) match
+        Ok(_) -> ()
+        Err(e) -> return Err(s"cannot reach ${to.text()}: ${e}")
+
+    sock.send_all(request_text(to, path, token).bytes) match
+        Ok(_) -> ()
+        Err(e) -> return Err(s"the request did not go: ${e}")
+
+    read_response(sock)
+end get
+
+private read_response(sock: sysl.net.Socket) -> Result[Response, string]
+    val r: &Reading = Reading(buf(), false)
+
+    val p = response_parser(e -> e match
+        Event.Body(b) -> r.body.extend(b)
+        Event.MessageComplete -> r.complete = true
+        _ -> ())
+
+    var chunk = [u8(0); 8192]
+
+    loop
+        val n = sock.recv(chunk) match
+            Ok(n) -> n
+            Err(e) -> return Err(s"the answer stopped: ${e}")
+
+        if n == 0
+            p.finish() match
+                Ok(_) -> ()
+                Err(f) -> return Err(s"the answer is not HTTP: ${f.reason}")
+            break
+
+        p.execute(chunk[0..<n]) match
+            Ok(_) -> ()
+            Err(f) -> return Err(s"the answer is not HTTP: ${f.reason}")
+
+        if r.complete then break
+
+    if !r.complete then return Err("the connection closed before the answer ended")
+
+    Ok(Response(p.status_code(), r.body))
+end read_response

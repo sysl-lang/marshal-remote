@@ -1,0 +1,82 @@
+// One request run on a thread of its own, so the frame loop never waits on the network.
+//
+// **The loop starts an exchange and looks at it once a frame; it never blocks on one.** A request
+// takes a few milliseconds on a quiet network and five seconds when the Mac has gone, and a frame
+// is sixteen, so `get` cannot run where the drawing does. Each exchange is one thread that does one
+// `get` and ends: a request every few seconds is nowhere near where a pool would pay, and a thread
+// that has ended holds nothing that a stuck one could.
+//
+// **Everything the two threads share is behind one lock**, and only copies cross it: the request
+// goes in before the thread starts, and the answer comes out once `finished` says it is there.
+
+module remote
+
+import sysl.buf.{Buf, buf}
+import sysl.threads.{Mutex, Thread, spawn}
+
+// What one exchange asks and what it got.
+private struct Slot
+    host: string
+    port: int
+    path: string
+    token: string
+    finished: bool
+    status: int
+    body: string
+    error: string
+
+private struct Shared
+    slot: Mutex[Slot]
+
+/** A request on its way. `poll` it once a frame. */
+struct Exchange
+    private shared: &Shared
+    private thread: Thread
+    /** The path asked for, so the answer can be routed back to whatever asked. */
+    path: string
+
+    /** The reply, once there is one; `None` while the request is still out. The thread is joined
+     * when the reply is taken, so call this until it answers and then drop the exchange. */
+    poll(self) -> Option[Reply]
+        val done = self.shared.slot.with((s) -> s.finished)
+
+        if !done then return None
+
+        self.thread.join()
+
+        val (status, body, error) = self.shared.slot.with((s) -> (s.status, s.body.copy(), s.error.copy()))
+
+        if status < 0 then return Some(Failed(error))
+
+        var bytes: Buf[u8] = buf()
+
+        bytes.extend(body.bytes)
+        Some(reply_of(Ok(Response(status, bytes))))
+    end poll
+end Exchange
+
+private run(sh: *Shared)
+    val (host, port, path, token) = sh.slot.with((s) -> (s.host.copy(), s.port, s.path.copy(), s.token.copy()))
+    val r = get(Endpoint(host, port), path, token)
+
+    r match
+        Ok(resp) ->
+            val body = sysl.text.from_utf8_lossy(resp.body.view())
+
+            sh.slot.with((s) ->
+                s.status = resp.status
+                s.body = body.copy()
+                s.finished = true)
+        Err(why) -> sh.slot.with((s) ->
+            s.status = -1
+            s.error = why.copy()
+            s.finished = true)
+end run
+
+/** Starts `GET path` against `to` on a thread of its own, or answers why it could not. */
+start(to: Endpoint, path: string, token: string) -> Result[Exchange, string]
+    val sh: &Shared = Shared(Mutex.new(Slot(to.host.copy(), to.port, path.copy(), token.copy(), false, 0, "", "")))
+
+    spawn(&run, &*sh) match
+        Some(t) -> Ok(Exchange(sh, t, path))
+        None -> Err("the system would not start a thread")

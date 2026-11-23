@@ -1,0 +1,32 @@
+// marshal-remote — a phone's read-only view of marshal, the machine's job manager.
+//
+// A program, not a package: nothing imports it. The two names Android shows are in
+// `gradle.properties`, one directory up; this name is the sysl package's own and appears nowhere a
+// person sees.
+package {
+  name    = "marshal-remote"
+  version = "0.1.0"
+
+  sysl = "0.13.0"
+}
+
+// **Three coordinates, and each is imported from directly.** Skitter brings SDL3 and the phone's
+// bridge, discovery included; syslUI's SDL driver brings the toolkit; llhttp reads the responses,
+// chunked or not, which is the part of HTTP worth not writing by hand. The sockets, the JSON and the
+// threads are the standard library's.
+//
+// **Skitter is pinned to a commit until discovery is released**: `discover` is on its
+// `marshal-remote` branch, not yet in a tag.
+dependencies {
+  skitter    { git = "github.com/sysl-lang/skitter",    rev = "ea6a4db" }
+  syslui-sdl { git = "github.com/sysl-lang/syslui-sdl", version = "0.2.33" }
+  llhttp     { git = "github.com/sysl-lang/llhttp",     version = "0.2.5" }
+}
+
+// `os` for the sockets and the threads, `heap` and `posix` for the chain below. Android answers all
+// three: Bionic is POSIX, and `Os.Android` is in the compiler's POSIX set.
+requires {
+  os    = true
+  heap  = true
+  posix = true
+}
