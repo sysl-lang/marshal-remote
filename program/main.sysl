@@ -145,8 +145,9 @@ private tick_list(m: &Model, s: &Session, at: Endpoint, dt: real)
     s.list match
         Some(x) -> x.poll() match
             Some(Body(b)) ->
+                val is_jobs = x.path == JOBS_PATH
                 s.list = None
-                if x.path == JOBS_PATH
+                if is_jobs
                     decode_jobs(b.view()) match
                         Ok(jobs) ->
                             m.jobs.set(jobs)

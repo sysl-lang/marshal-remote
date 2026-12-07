@@ -16,8 +16,8 @@ package {
 // threads are the standard library's. Discovery arrived in skitter 0.4.0.
 dependencies {
   skitter    { git = "github.com/sysl-lang/skitter",    version = "0.4.0" }
-  syslui-sdl { git = "github.com/sysl-lang/syslui-sdl", version = "0.2.34" }
-  llhttp     { git = "github.com/sysl-lang/llhttp",     version = "0.2.5" }
+  syslui-sdl { git = "github.com/sysl-lang/syslui-sdl", version = "0.2.36" }
+  llhttp     { git = "github.com/sysl-lang/llhttp",     version = "0.2.6" }
 }
 
 // `os` for the sockets and the threads, `heap` and `posix` for the chain below. Android answers all
