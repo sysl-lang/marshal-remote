@@ -5,9 +5,9 @@
 // person sees.
 package {
   name    = "marshal-remote"
-  version = "0.1.0"
+  version = "0.1.1"
 
-  sysl = "0.13.0"
+  sysl = "0.21.0"
 }
 
 // **Three coordinates, and each is imported from directly.** Skitter brings SDL3 and the phone's
@@ -15,9 +15,9 @@ package {
 // chunked or not, which is the part of HTTP worth not writing by hand. The sockets, the JSON and the
 // threads are the standard library's. Discovery arrived in skitter 0.4.0.
 dependencies {
-  skitter    { git = "github.com/sysl-lang/skitter",    version = "0.4.0" }
-  syslui-sdl { git = "github.com/sysl-lang/syslui-sdl", version = "0.2.37" }
-  llhttp     { git = "github.com/sysl-lang/llhttp",     version = "0.2.6" }
+  skitter    { git = "github.com/sysl-lang/skitter",    version = "0.4.1" }
+  syslui-sdl { git = "github.com/sysl-lang/syslui-sdl", version = "0.2.40" }
+  llhttp     { git = "github.com/sysl-lang/llhttp",     version = "0.2.7" }
 }
 
 // `os` for the sockets and the threads, `heap` and `posix` for the chain below. Android answers all
