@@ -1,0 +1,17 @@
+// How long the window may sleep between the things the loop asks marshal for.
+
+module remote
+
+/** The seconds until the soonest of the list, the open job's line and its log is due, each `None`
+ * while no clock runs for it: its request is out, and the thread wakes the loop when it is answered,
+ * or it is not on screen. `None` where no clock runs at all. */
+nap(list: Option[real], detail: Option[real], log: Option[real]) -> Option[real]
+    var soonest: Option[real] = None
+
+    for due in [list, detail, log]
+        due match
+            Some(s) -> soonest = Some(soonest.unwrap_or(s).min(s).max(0.0))
+            None -> ()
+
+    soonest
+end nap

@@ -14,7 +14,7 @@ import remote.*
 import sh.sysl.skitter.{app_prefs, discover, discovery_generation, logcat, request_permission}
 import sh.sysl.skitter.{services, stop_discovery, Prefs, Service}
 import sh.sysl.ui.*
-import sh.sysl.ui_sdl.{app, run}
+import sh.sysl.ui_sdl.{app, rest, rest_for, run}
 import sysl.buf.{Buf, buf}
 import sysl.log.info
 
@@ -28,6 +28,9 @@ const SERVICE_TYPE: string = "_marshal._tcp"
 
 // How often the list and a job's own line are asked for again, in seconds.
 const REFRESH_S: real = 3.0
+
+// How often the connect screen looks for what discovery has found, in seconds.
+const DISCOVERY_S: real = 0.5
 
 // How many lines of a log are shown while it is followed.
 const FOLLOW_LINES: int = 60
@@ -235,6 +238,10 @@ end tick_log
 private frame(m: &Model, s: &Session, dt: real)
     if s.paused then return
 
+    work(m, s, dt)
+    sleep_until_due(m, s)
+
+private work(m: &Model, s: &Session, dt: real)
     if m.screen.read() == CONNECT
         val g = discovery_generation()
 
@@ -253,6 +260,23 @@ private frame(m: &Model, s: &Session, dt: real)
                 tick_detail(m, s, at, j.id, dt)
                 tick_log(m, s, at, dt)
             None -> ()
+
+// What the next frame is wanted for, said once this one's work is done. An answer on its way wakes the
+// loop itself; a discovery's findings and each request's turn are looked for by the clock.
+private sleep_until_due(m: &Model, s: &Session)
+    if m.screen.read() == CONNECT
+        rest_for(DISCOVERY_S)
+        return
+
+    val on_job = m.screen.read() == JOB && m.job.read().is_some()
+    val list = if s.list.is_none() then Some(REFRESH_S - s.since_list) else None
+    val detail = if on_job && s.detail.is_none() then Some(REFRESH_S - s.since_detail) else None
+    val log = if on_job && s.log.is_none() && !m.tail.read().done then Some(s.log_wait) else None
+
+    nap(list, detail, log) match
+        Some(seconds) -> rest_for(seconds)
+        None -> rest()
+end sleep_until_due
 
 // ## The screens
 

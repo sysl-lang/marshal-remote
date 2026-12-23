@@ -11,6 +11,7 @@
 
 module remote
 
+import sh.sysl.ui_sdl.wake
 import sysl.buf.{Buf, buf}
 import sysl.threads.{Mutex, Thread, spawn}
 
@@ -71,6 +72,9 @@ private run(sh: *Shared)
             s.status = -1
             s.error = why.copy()
             s.finished = true)
+
+    // The loop may be asleep until its next request is due.
+    wake()
 end run
 
 /** Starts `GET path` against `to` on a thread of its own, or answers why it could not. */

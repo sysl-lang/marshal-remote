@@ -1,0 +1,14 @@
+module remote
+@tests
+
+@test("the window sleeps until the soonest thing due, and without a limit where nothing is")
+soonest_due()
+    assert(nap(None, None, None) == None)
+    assert(nap(Some(3.0), None, None) == Some(3.0))
+    assert(nap(Some(3.0), Some(2.0), Some(2.5)) == Some(2.0))
+    assert(nap(None, Some(2.0), Some(0.5)) == Some(0.5))
+
+@test("what is already due is asked for at once")
+overdue()
+    assert(nap(Some(-4.0), None, None) == Some(0.0))
+    assert(nap(Some(3.0), Some(-1.0), None) == Some(0.0))
